@@ -10,6 +10,7 @@ A collection of command-line tools for managing music collections, specifically 
 - **Artist-Specific Rules**: Per-artist exclude lists for studio album filtering
 - **Phish Collection Tools**: Dedicated Python tools for comparing, renaming, merging, and tag-normalizing Phish live show collections
 - **Audio Processing**: FLAC to ALAC conversion with metadata correction
+- **Video Loudness Normalization**: Write -16 LUFS copies of concert videos without re-encoding the picture
 - **Comprehensive Testing**: Full test suite with GitHub Actions CI/CD
 
 ## Quick Start
@@ -171,6 +172,17 @@ bin/borg-backup-test
 borg break-lock /data/media-nas/Backups/borg
 ```
 
+### Video Normalize (`bin/video-normalize`)
+
+Writes loudness-normalized copies of videos into one directory, leaving the originals alone. Audio is re-encoded to 256k AAC at -16 LUFS; video, subtitles and chapters are copied as they are.
+
+```bash
+bin/video-normalize /path/to/show.mkv /path/to/other.mp4
+bin/video-normalize -o /some/dir < list.txt   # one path per line
+```
+
+Outputs keep the source file name. If that name already exists in the output directory, the video is skipped with a warning. Set the default output directory with `VIDEO_NORMALIZE_DIR`, in the environment or in `.env`.
+
 ### Audio Functions (`zsh/functions/`)
 
 Shell functions for audio processing:
@@ -202,12 +214,13 @@ cd .. && rm -rf bats-core
 
 The repo has two test suites that together cover all functionality.
 
-**Bats tests** (sync scripts):
+**Bats tests** (sync scripts and `video-normalize`):
 ```bash
 cd tests
-bats *.bats                       # Run all bats tests (28 tests)
+bats *.bats                       # Run all bats tests (38 tests)
 bats sync-lib.bats                # Unit tests (19 tests)
 bats music-sync.bats              # Integration tests (9 tests)
+bats video-normalize.bats         # video-normalize tests (10 tests)
 bats --verbose-run *.bats         # Verbose output for debugging
 bats --filter "load_global_config" sync-lib.bats
 ```
@@ -334,7 +347,8 @@ bin/                             # Phish collection Python tools
 ├── phish-rename                # Rename downloads to canonical LivePhish format
 ├── phish-compare               # Compare existing collection vs torrent
 ├── phish-merge                 # Merge torrent into existing collection
-└── phish-retag                 # Normalize album/disc tags on canonical show dirs
+├── phish-retag                 # Normalize album/disc tags on canonical show dirs
+└── video-normalize             # Write loudness-normalized copies of videos
 
 sync/
 ├── config/                    # Configuration files
@@ -346,7 +360,7 @@ sync/
 └── *-excludes.txt          # Studio album exclude lists
 
 tests/                        # Test suite
-├── *.bats                   # Bats tests for sync scripts (28 tests)
+├── *.bats                   # Bats tests for sync scripts and video-normalize (38 tests)
 ├── test_phish_*.py          # Pytest tests for bin/ tools (244 tests)
 ├── test_helper.bash         # Bats test utilities
 └── README.md                # Testing documentation
