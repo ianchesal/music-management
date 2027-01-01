@@ -7,6 +7,7 @@ This directory contains comprehensive tests for the music synchronization script
 - **`test_helper.bash`** - Common test utilities and helper functions
 - **`sync-lib.bats`** - Unit tests for the sync library functions
 - **`music-sync.bats`** - Integration tests for the main music-sync script
+- **`video-normalize.bats`** - Tests for `bin/video-normalize` (ffmpeg is mocked, except in one test that is skipped if it isn't installed)
 
 ## Running Tests Locally
 

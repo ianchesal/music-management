@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+#
+# Write loudness-normalized copies of videos into one output directory.
+# Originals are never modified.
+#
+# Equivalent to:
+#   ffmpeg-normalize -t -16 --keep-loudness-range-target -c:a aac -b:a 256k -ar 48000
+#
+# Each audio track is measured, then normalized separately. Video, subtitles
+# and chapters are copied untouched. The container is kept, except for formats
+# that don't reliably hold AAC (webm, wmv, mpg, ...), which become .mkv.
+# Outputs keep the source's file name, without its folder. If a file with that
+# name already exists in the output directory, the video is skipped with a
+# warning.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/../.env"
+DEFAULT_OUT_DIR=/data/media/Sorted/OBS
+TARGET_I=-16
+TARGET_TP=-2    # ffmpeg-normalize's default true peak ceiling
+
+usage() {
+  cat <<USAGE
+usage: ${0##*/} [-o DIR] VIDEO...
+       ${0##*/} [-o DIR] < list.txt     (one path per line)
+
+  -o DIR  output directory. Otherwise VIDEO_NORMALIZE_DIR from the environment,
+          then from .env at the repo root, then $DEFAULT_OUT_DIR
+  -h      show this help
+USAGE
+}
+
+# Print VIDEO_NORMALIZE_DIR from the .env file, if it's set there.
+env_file_dir() {
+  [[ -f $ENV_FILE ]] || return 0
+  sed -n 's/^[[:space:]]*VIDEO_NORMALIZE_DIR=//p' "$ENV_FILE" | tail -n 1 |
+    sed "s/[[:space:]]*\$//; s/^\([\"']\)\(.*\)\1\$/\2/"
+}
+
+out_dir=
+while getopts ':o:h' opt; do
+  case $opt in
+    o) out_dir=$OPTARG ;;
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+out_dir=${out_dir:-${VIDEO_NORMALIZE_DIR:-}}
+out_dir=${out_dir:-$(env_file_dir)}
+out_dir=${out_dir:-$DEFAULT_OUT_DIR}
+if [[ ! -d $out_dir ]]; then
+  echo "error: output directory not found: $out_dir" >&2
+  exit 1
+fi
+OUT_DIR=$(cd -- "$out_dir" && pwd)
+
+partial=
+trap '[[ -z $partial ]] || rm -f -- "$partial"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+for tool in ffmpeg ffprobe jq; do
+  command -v "$tool" >/dev/null || { echo "error: $tool not found" >&2; exit 1; }
+done
+
+# Print the output file name for an input path.
+output_name() {
+  local base=${1##*/} ext=
+  [[ $base == *.* ]] && ext=${base##*.}
+  case ${ext,,} in
+    mp4|m4v|mov|mkv|avi|flv|ts|mts|m2ts|3gp) echo "$base" ;;
+    *) echo "${base%.*}.mkv" ;;
+  esac
+}
+
+# Measure audio track $2 of file $1 and print the second-pass filter for it.
+build_filter() {
+  local log json
+  if ! log=$(ffmpeg -nostdin -hide_banner -nostats -i "file:$1" -map "0:a:$2" \
+      -af "loudnorm=I=$TARGET_I:TP=$TARGET_TP:print_format=json" -f null - 2>&1); then
+    tail -n 5 <<<"$log" >&2
+    return 1
+  fi
+  json=$(sed -n '/^{/,/^}/p' <<<"$log")
+
+  # Silent tracks measure as -inf, which loudnorm won't accept: pass them through.
+  if jq -e '.input_i | test("inf")' <<<"$json" >/dev/null; then
+    echo "  track $(($2 + 1)): silent, leaving level alone" >&2
+    echo anull
+    return
+  fi
+
+  # Using the measured loudness range as the target is what
+  # --keep-loudness-range-target does. Clamps are loudnorm's accepted ranges.
+  jq -er --argjson i "$TARGET_I" --argjson tp "$TARGET_TP" '
+    def clamp($lo; $hi): [[., $lo] | max, $hi] | min;
+    map_values(tonumber? // .)
+    | "loudnorm=I=\($i):TP=\($tp):LRA=\(.input_lra | clamp(1; 50))"
+      + ":measured_I=\(.input_i | clamp(-99; 0))"
+      + ":measured_TP=\(.input_tp | clamp(-99; 99))"
+      + ":measured_LRA=\(.input_lra | clamp(0; 99))"
+      + ":measured_thresh=\(.input_thresh | clamp(-99; 0))"
+      + ":offset=\(.target_offset | clamp(-99; 99)):linear=true"' <<<"$json" || return 1
+
+  jq -r --argjson i "$TARGET_I" --argjson tp "$TARGET_TP" --argjson n "$(($2 + 1))" '
+    "  track \($n): \(.input_i) LUFS -> \($i) LUFS" +
+    if (.input_tp | tonumber) + $i - (.input_i | tonumber) > $tp
+    then " (peaks too high for plain gain, using dynamic mode)" else "" end' <<<"$json" >&2
+}
+
+# Normalize file $1 into $2.
+normalize() {
+  local in=$1 out=$2 tracks filter i
+  local -a filters=()
+
+  tracks=$(ffprobe -v error -select_streams a -show_entries stream=index \
+    -of json "file:$in" | jq '.streams | length') || return 1
+  if ((tracks == 0)); then
+    echo "  no audio tracks" >&2
+    return 1
+  fi
+
+  for ((i = 0; i < tracks; i++)); do
+    filter=$(build_filter "$in" "$i") || return 1
+    filters+=("-filter:a:$i" "$filter")
+  done
+
+  # Write under a temporary name so an interrupted run never leaves a
+  # half-written file that the next run would skip.
+  partial="$OUT_DIR/.partial-$$-${out##*/}"
+  ffmpeg -nostdin -hide_banner -v warning -stats -y -fflags +genpts -i "file:$in" \
+    -map '0:v?' -map 0:a -map '0:s?' -map '0:t?' -c:v copy -c:s copy -c:t copy \
+    "${filters[@]}" -c:a aac -b:a 256k -ar 48000 "file:$partial" &&
+    mv -- "$partial" "$out"
+  local status=$?
+  ((status == 0)) || rm -f -- "$partial"
+  partial=
+  return "$status"
+}
+
+if (($#)); then
+  videos=("$@")
+elif [[ ! -t 0 ]]; then
+  mapfile -t videos
+else
+  usage >&2
+  exit 2
+fi
+
+done_count=0
+skipped=()
+failed=()
+declare -A written=()
+
+for video in "${videos[@]}"; do
+  [[ -n $video ]] || continue
+  if [[ ! -f $video ]]; then
+    echo "FAIL  $video: no such file" >&2
+    failed+=("$video")
+    continue
+  fi
+
+  out="$OUT_DIR/$(output_name "$video")"
+  if [[ -e $out ]]; then
+    note="${out##*/} already exists in $OUT_DIR"
+    [[ -z ${written[$out]:-} ]] || note+=", made from ${written[$out]} in this run"
+    echo "WARN  skipping $video: $note" >&2
+    skipped+=("$video ($note)")
+  else
+    echo "start $video"
+    if normalize "$video" "$out"; then
+      echo "done  $out"
+      written[$out]=$video
+      done_count=$((done_count + 1))
+    else
+      echo "FAIL  $video" >&2
+      failed+=("$video")
+    fi
+  fi
+done
+
+echo
+echo "$done_count normalized, ${#skipped[@]} skipped, ${#failed[@]} failed"
+if ((${#skipped[@]})); then
+  printf '  skipped: %s\n' "${skipped[@]}"
+fi
+if ((${#failed[@]})); then
+  printf '  failed: %s\n' "${failed[@]}"
+  exit 1
+fi

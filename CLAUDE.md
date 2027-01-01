@@ -11,6 +11,8 @@ This is a collection of music management tools for handling live show collection
 3. **ZSH Functions** (`zsh/functions/`): Audio conversion and metadata utilities
 4. **Borg Backup** (`bin/borg-backup`, `systemd/`): Bash script and systemd units for nightly incremental backup of the music library to a local NAS using Borg. Retention: 30 daily + 4 weekly + 12 monthly.
 
+5. **Video Normalize** (`bin/video-normalize`): Bash script that writes loudness-normalized (-16 LUFS) copies of videos into a single output directory
+
 ## Key Architecture Patterns
 
 ### Phish Collection Tools (`bin/`)
@@ -32,6 +34,12 @@ Collection/intake paths resolve consistently across all five tools, in this orde
 A `.env` file is loaded only to fill in variables not already set in the real shell environment, and is git-ignored — copy `.env.example` to `.env` and fill in your paths to avoid typing them on every invocation.
 
 Python deps: `pip install -r requirements.txt` (`requests`, `beautifulsoup4`, `mutagen`).
+
+### Video Normalize (`bin/video-normalize`)
+- Two-pass ffmpeg `loudnorm` per audio track; video, subtitles and chapters are stream-copied. Originals are never modified
+- Output is flat: outputs keep the source file name, and an existing output is skipped with a warning
+- Output directory order: `-o DIR` > `VIDEO_NORMALIZE_DIR` in the environment > the same key in `.env` > `/data/media/Sorted/OBS`
+- Writes to a `.partial-*` file and renames on success, so an interrupted run never leaves a file that later runs would skip
 
 ### Sync Script Pattern
 All sync scripts follow a common pattern:
@@ -83,6 +91,12 @@ bin/phish-retag /some/other/collection --cache /tmp/cache.json
 ./sync/music-sync --help             # Show available artists and usage
 ```
 
+### Video Normalize
+```bash
+bin/video-normalize /path/to/show.mkv /path/to/other.mp4
+bin/video-normalize -o /some/dir < list.txt   # one path per line
+```
+
 ### Borg Backup
 ```bash
 # Run smoke test (uses temp dirs, safe anytime)
@@ -114,12 +128,13 @@ flacinfo *.flac                         # Display track information
 
 The repo has two test suites. All tests must pass before merging.
 
-### Bats Tests (sync scripts — 28 tests)
+### Bats Tests (sync scripts and video-normalize — 38 tests)
 ```bash
 cd tests
-bats *.bats                    # Run all 28 bats tests
+bats *.bats                    # Run all 38 bats tests
 bats sync-lib.bats            # Unit tests (19 tests)
 bats music-sync.bats          # Integration tests (9 tests)
+bats video-normalize.bats     # video-normalize tests (10 tests)
 bats --verbose-run *.bats     # Verbose output for debugging
 ```
 
@@ -174,6 +189,7 @@ Required external tools:
   - `phish-retag` — Normalize album tags to YYYY/MM/DD Venue, City, ST and date tags to YYYY-MM-DD
   - `borg-backup` — Incremental Borg backup: init, create, prune, compact
   - `borg-backup-test` — Smoke test helper using temp directories (safe to run anytime)
+  - `video-normalize` — Write loudness-normalized copies of videos
 - `sync/` — Music synchronization scripts and configurations
   - `config/` — Configuration files (global environment settings and per-artist configs)
   - `lib/` — Shared library functions (sync-lib.sh)
@@ -184,11 +200,11 @@ Required external tools:
   - `borg-music-backup.timer` — Nightly trigger (2am, persistent)
 - `zsh/functions/` — Audio utility functions designed for zsh
 - `tests/` — Test suite
-  - `*.bats` — Bats tests for sync scripts
+  - `*.bats` — Bats tests for sync scripts and video-normalize
   - `test_phish_*.py` — Pytest tests for bin/ tools
   - `test_helper.bash` — Bats test utilities
 - `requirements.txt` — Python dependencies for bin/ tools
-- `.env.example` — Template for `.env` (git-ignored); copy to `.env` and set `PHISH_COLLECTION_DIR`/`PHISH_INTAKE_DIR`
+- `.env.example` — Template for `.env` (git-ignored); copy to `.env` and set `PHISH_COLLECTION_DIR`/`PHISH_INTAKE_DIR`/`VIDEO_NORMALIZE_DIR`
 
 ## Important Notes
 
